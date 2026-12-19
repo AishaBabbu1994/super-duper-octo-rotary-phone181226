@@ -4,6 +4,7 @@ import time
 import requests
 
 ROLES_FILE = "roles_guardados.json"
+DEFAULT_API_TYPE = "auto"
 DEFAULT_HOST = "https://generativelanguage.googleapis.com"
 DEFAULT_MODEL = "gemini-3.1-flash-lite"
 DEFAULT_MAX_TOKENS = 1024
@@ -49,23 +50,25 @@ def pedir_rol_en_consola(roles: dict) -> str:
 
 def pedir_datos_en_consola() -> dict:
     roles = load_roles()
-    print("\n=== CONFIGURACIÓN (PYDROID) ===")
+    print("\n=== CONFIGURACIÓN UNIVERSAL (PYDROID) ===")
 
-    token = input("1/6 Token de Telegram (BotFather): ").strip()
+    token = input("1/7 Token de Telegram (BotFather): ").strip()
     while not token:
         token = input("Token obligatorio: ").strip()
 
-    api_key = input("2/6 API Key de Gemini: ").strip()
-    while not api_key:
-        api_key = input("API Key obligatoria: ").strip()
+    api_key = input("2/7 API Key (Enter si es local tipo Ollama): ").strip()
 
-    host = input(f"3/6 Host [{DEFAULT_HOST}]: ").strip()
+    host = input(f"3/7 Host de la API [{DEFAULT_HOST}]: ").strip()
     host = DEFAULT_HOST if not host or host == "-" else host.rstrip("/")
 
-    model = input(f"4/6 Modelo [{DEFAULT_MODEL}]: ").strip()
+    api_type = input("4/7 Formato API (auto / gemini / openai) [auto]: ").strip().lower()
+    if api_type not in ("auto", "gemini", "openai"):
+        api_type = DEFAULT_API_TYPE
+
+    model = input(f"5/7 Modelo [{DEFAULT_MODEL}]: ").strip()
     model = DEFAULT_MODEL if not model or model == "-" else model
 
-    max_raw = input(f"5/6 maxOutputTokens [{DEFAULT_MAX_TOKENS}]: ").strip()
+    max_raw = input(f"6/7 maxOutputTokens / max_tokens [{DEFAULT_MAX_TOKENS}]: ").strip()
     try:
         max_tokens = int(max_raw) if max_raw else DEFAULT_MAX_TOKENS
         if max_tokens < 1:
@@ -81,17 +84,28 @@ def pedir_datos_en_consola() -> dict:
         save_roles(roles)
         print(f"Guardado como '{nombre_rol}'.")
 
-    proxy = input("6/6 Proxy opcional (Enter para ninguno): ").strip()
+    proxy = input("7/7 Proxy opcional (Enter para ninguno): ").strip()
 
     return {
         "token": token,
         "api_key": api_key,
         "host": host,
+        "api_type": api_type,
         "model": model,
         "max_tokens": max_tokens,
         "role": role,
         "proxy": proxy or None,
     }
+
+
+def resolver_tipo_api(cfg: dict) -> str:
+    tipo = cfg.get("api_type", "auto")
+    if tipo in ("gemini", "openai"):
+        return tipo
+    host_low = cfg["host"].lower()
+    if "generativelanguage.googleapis.com" in host_low or "gemini" in host_low:
+        return "gemini"
+    return "openai"
 
 
 def dividir_mensaje(texto: str, limite: int = TELEGRAM_MAX_CHARS) -> list[str]:
@@ -125,32 +139,67 @@ def enviar_texto(token: str, chat_id: int, texto: str, proxies: dict | None) -> 
         tg_request(token, "sendMessage", proxies, chat_id=chat_id, text=parte)
 
 
-def llamar_gemini(cfg: dict, history: list, user_text: str) -> str:
-    url = f"{cfg['host']}/v1beta/models/{cfg['model']}:generateContent"
-    contents = list(history)
-    contents.append({"role": "user", "parts": [{"text": user_text}]})
+def llamar_gemini(cfg: dict, contents: list, proxies: dict | None) -> str:
+    base = cfg["host"].rstrip("/")
+    if base.endswith("/v1beta"):
+        url = f"{base}/models/{cfg['model']}:generateContent"
+    else:
+        url = f"{base}/v1beta/models/{cfg['model']}:generateContent"
 
     payload = {
         "system_instruction": {"parts": [{"text": cfg["role"]}]},
         "contents": contents,
         "generationConfig": {"maxOutputTokens": cfg["max_tokens"]},
     }
-    proxies = {"http": cfg["proxy"], "https": cfg["proxy"]} if cfg.get("proxy") else None
-    resp = requests.post(
-        url,
-        params={"key": cfg["api_key"]},
-        json=payload,
-        proxies=proxies,
-        timeout=60,
-    )
+    params = {"key": cfg["api_key"]} if cfg.get("api_key") else {}
+    resp = requests.post(url, params=params, json=payload, proxies=proxies, timeout=60)
     resp.raise_for_status()
     data = resp.json()
-
     parts = data["candidates"][0]["content"]["parts"]
-    reply = "\n".join(p.get("text", "") for p in parts).strip()
+    return "\n".join(p.get("text", "") for p in parts).strip()
 
-    contents.append({"role": "model", "parts": [{"text": reply}]})
-    history[:] = contents[-12:]
+
+def llamar_openai_compatible(cfg: dict, messages: list, proxies: dict | None) -> str:
+    base = cfg["host"].rstrip("/")
+    if base.endswith("/chat/completions"):
+        url = base
+    elif base.endswith("/v1"):
+        url = f"{base}/chat/completions"
+    else:
+        url = f"{base}/v1/chat/completions"
+
+    headers = {"Content-Type": "application/json"}
+    if cfg.get("api_key"):
+        headers["Authorization"] = f"Bearer {cfg['api_key']}"
+
+    payload = {
+        "model": cfg["model"],
+        "messages": [{"role": "system", "content": cfg["role"]}] + messages,
+        "max_tokens": cfg["max_tokens"],
+    }
+    resp = requests.post(url, headers=headers, json=payload, proxies=proxies, timeout=60)
+    resp.raise_for_status()
+    data = resp.json()
+    choice = data["choices"][0]
+    msg = choice.get("message") or {}
+    return (msg.get("content") or choice.get("text") or "").strip()
+
+
+def llamar_llm(cfg: dict, history: list, user_text: str, proxies: dict | None) -> str:
+    tipo = resolver_tipo_api(cfg)
+    if tipo == "gemini":
+        contents = list(history)
+        contents.append({"role": "user", "parts": [{"text": user_text}]})
+        reply = llamar_gemini(cfg, contents, proxies)
+        contents.append({"role": "model", "parts": [{"text": reply}]})
+        history[:] = contents[-12:]
+        return reply
+
+    messages = list(history)
+    messages.append({"role": "user", "content": user_text})
+    reply = llamar_openai_compatible(cfg, messages, proxies)
+    messages.append({"role": "assistant", "content": reply})
+    history[:] = messages[-12:]
     return reply
 
 
@@ -160,7 +209,7 @@ def main() -> None:
     histories: dict[int, list] = {}
     offset = None
 
-    print("Bot activo en Pydroid. Detén con el botón Stop.")
+    print(f"Bot activo ({resolver_tipo_api(cfg)}). Detén con Stop.")
     while True:
         try:
             params = {"timeout": 25}
@@ -181,7 +230,7 @@ def main() -> None:
                     enviar_texto(
                         cfg["token"],
                         chat_id,
-                        f"Listo. Modelo: {cfg['model']} | maxOutputTokens: {cfg['max_tokens']}",
+                        f"Listo ({resolver_tipo_api(cfg)}). Modelo: {cfg['model']} | max_tokens: {cfg['max_tokens']}",
                         proxies,
                     )
                 elif text.startswith("/rol"):
@@ -195,33 +244,31 @@ def main() -> None:
                 elif text.startswith("/tokens"):
                     arg = text[7:].strip()
                     if not arg:
-                        enviar_texto(
-                            cfg["token"],
-                            chat_id,
-                            f"maxOutputTokens actual: {cfg['max_tokens']}",
-                            proxies,
-                        )
+                        enviar_texto(cfg["token"], chat_id, f"max_tokens actual: {cfg['max_tokens']}", proxies)
                     else:
                         try:
                             val = int(arg)
                             if val < 1:
                                 raise ValueError
                             cfg["max_tokens"] = val
-                            enviar_texto(
-                                cfg["token"],
-                                chat_id,
-                                f"maxOutputTokens actualizado a {val}.",
-                                proxies,
-                            )
+                            enviar_texto(cfg["token"], chat_id, f"max_tokens actualizado a {val}.", proxies)
                         except ValueError:
                             enviar_texto(cfg["token"], chat_id, "Uso: /tokens 1024", proxies)
+                elif text.startswith("/tipo"):
+                    arg = text[5:].strip().lower()
+                    if arg in ("auto", "gemini", "openai"):
+                        cfg["api_type"] = arg
+                        histories[chat_id] = []
+                        enviar_texto(cfg["token"], chat_id, f"Formato cambiado a {arg} y memoria limpia.", proxies)
+                    else:
+                        enviar_texto(cfg["token"], chat_id, "Uso: /tipo auto|gemini|openai", proxies)
                 else:
                     hist = histories.setdefault(chat_id, [])
                     try:
-                        reply = llamar_gemini(cfg, hist, text)
+                        reply = llamar_llm(cfg, hist, text, proxies)
                         enviar_texto(cfg["token"], chat_id, reply, proxies)
                     except Exception as e:
-                        enviar_texto(cfg["token"], chat_id, f"Error al consultar Gemini: {e}", proxies)
+                        enviar_texto(cfg["token"], chat_id, f"Error al consultar el host: {e}", proxies)
         except KeyboardInterrupt:
             print("\nDetenido.")
             break
@@ -232,4 +279,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-    
