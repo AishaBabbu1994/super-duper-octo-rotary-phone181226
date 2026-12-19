@@ -1,0 +1,235 @@
+import json
+import os
+import time
+import requests
+
+ROLES_FILE = "roles_guardados.json"
+DEFAULT_HOST = "https://generativelanguage.googleapis.com"
+DEFAULT_MODEL = "gemini-3.1-flash-lite"
+DEFAULT_MAX_TOKENS = 1024
+TELEGRAM_MAX_CHARS = 4096
+DEFAULT_ROLES = {
+    "enriquette": "# Prompt de Rol: Madame Enriquette de Valmont\nElegante, perspicaz, irónica y con modales de salón.",
+    "tutor": "Actúa como un tutor paciente, claro y directo que explica conceptos complejos con ejemplos simples.",
+    "editor": "Actúa como un editor literario exigente que cuida el ritmo, la precisión y el estilo.",
+}
+
+
+def load_roles() -> dict:
+    if os.path.exists(ROLES_FILE):
+        with open(ROLES_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    save_roles(DEFAULT_ROLES)
+    return dict(DEFAULT_ROLES)
+
+
+def save_roles(roles: dict) -> None:
+    with open(ROLES_FILE, "w", encoding="utf-8") as f:
+        json.dump(roles, f, ensure_ascii=False, indent=2)
+
+
+def pedir_rol_en_consola(roles: dict) -> str:
+    print("\n--- Rol / Personalidad (System Prompt) ---")
+    print("Roles guardados:", ", ".join(roles.keys()))
+    print("Usa '-' para Madame Enriquette, el nombre de un rol, o pega el texto y escribe FIN.")
+    lines = []
+    while True:
+        line = input()
+        cmd = line.strip()
+        if cmd == "FIN":
+            break
+        if not lines and cmd == "-":
+            return roles["enriquette"]
+        if not lines and cmd.lower() in roles:
+            return roles[cmd.lower()]
+        lines.append(line)
+    texto = "\n".join(lines).strip()
+    return texto if texto else roles["enriquette"]
+
+
+def pedir_datos_en_consola() -> dict:
+    roles = load_roles()
+    print("\n=== CONFIGURACIÓN (PYDROID) ===")
+
+    token = input("1/6 Token de Telegram (BotFather): ").strip()
+    while not token:
+        token = input("Token obligatorio: ").strip()
+
+    api_key = input("2/6 API Key de Gemini: ").strip()
+    while not api_key:
+        api_key = input("API Key obligatoria: ").strip()
+
+    host = input(f"3/6 Host [{DEFAULT_HOST}]: ").strip()
+    host = DEFAULT_HOST if not host or host == "-" else host.rstrip("/")
+
+    model = input(f"4/6 Modelo [{DEFAULT_MODEL}]: ").strip()
+    model = DEFAULT_MODEL if not model or model == "-" else model
+
+    max_raw = input(f"5/6 maxOutputTokens [{DEFAULT_MAX_TOKENS}]: ").strip()
+    try:
+        max_tokens = int(max_raw) if max_raw else DEFAULT_MAX_TOKENS
+        if max_tokens < 1:
+            max_tokens = DEFAULT_MAX_TOKENS
+    except ValueError:
+        max_tokens = DEFAULT_MAX_TOKENS
+
+    role = pedir_rol_en_consola(roles)
+
+    nombre_rol = input("Guardar rol con nombre (Enter para omitir): ").strip().lower()
+    if nombre_rol:
+        roles[nombre_rol] = role
+        save_roles(roles)
+        print(f"Guardado como '{nombre_rol}'.")
+
+    proxy = input("6/6 Proxy opcional (Enter para ninguno): ").strip()
+
+    return {
+        "token": token,
+        "api_key": api_key,
+        "host": host,
+        "model": model,
+        "max_tokens": max_tokens,
+        "role": role,
+        "proxy": proxy or None,
+    }
+
+
+def dividir_mensaje(texto: str, limite: int = TELEGRAM_MAX_CHARS) -> list[str]:
+    if len(texto) <= limite:
+        return [texto]
+    partes = []
+    restante = texto
+    while restante:
+        if len(restante) <= limite:
+            partes.append(restante)
+            break
+        corte = restante.rfind("\n", 0, limite)
+        if corte == -1:
+            corte = restante.rfind(" ", 0, limite)
+        if corte == -1:
+            corte = limite
+        partes.append(restante[:corte].strip())
+        restante = restante[corte:].lstrip()
+    return [p for p in partes if p]
+
+
+def tg_request(token: str, method: str, proxies: dict | None, **params) -> dict:
+    url = f"https://api.telegram.org/bot{token}/{method}"
+    resp = requests.post(url, json=params, proxies=proxies, timeout=45)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def enviar_texto(token: str, chat_id: int, texto: str, proxies: dict | None) -> None:
+    for parte in dividir_mensaje(texto):
+        tg_request(token, "sendMessage", proxies, chat_id=chat_id, text=parte)
+
+
+def llamar_gemini(cfg: dict, history: list, user_text: str) -> str:
+    url = f"{cfg['host']}/v1beta/models/{cfg['model']}:generateContent"
+    contents = list(history)
+    contents.append({"role": "user", "parts": [{"text": user_text}]})
+
+    payload = {
+        "system_instruction": {"parts": [{"text": cfg["role"]}]},
+        "contents": contents,
+        "generationConfig": {"maxOutputTokens": cfg["max_tokens"]},
+    }
+    proxies = {"http": cfg["proxy"], "https": cfg["proxy"]} if cfg.get("proxy") else None
+    resp = requests.post(
+        url,
+        params={"key": cfg["api_key"]},
+        json=payload,
+        proxies=proxies,
+        timeout=60,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+
+    parts = data["candidates"][0]["content"]["parts"]
+    reply = "\n".join(p.get("text", "") for p in parts).strip()
+
+    contents.append({"role": "model", "parts": [{"text": reply}]})
+    history[:] = contents[-12:]
+    return reply
+
+
+def main() -> None:
+    cfg = pedir_datos_en_consola()
+    proxies = {"http": cfg["proxy"], "https": cfg["proxy"]} if cfg.get("proxy") else None
+    histories: dict[int, list] = {}
+    offset = None
+
+    print("Bot activo en Pydroid. Detén con el botón Stop.")
+    while True:
+        try:
+            params = {"timeout": 25}
+            if offset is not None:
+                params["offset"] = offset
+            data = tg_request(cfg["token"], "getUpdates", proxies, **params)
+
+            for upd in data.get("result", []):
+                offset = upd["update_id"] + 1
+                msg = upd.get("message") or {}
+                text = (msg.get("text") or "").strip()
+                chat_id = (msg.get("chat") or {}).get("id")
+                if not chat_id or not text:
+                    continue
+
+                if text.startswith("/start"):
+                    histories[chat_id] = []
+                    enviar_texto(
+                        cfg["token"],
+                        chat_id,
+                        f"Listo. Modelo: {cfg['model']} | maxOutputTokens: {cfg['max_tokens']}",
+                        proxies,
+                    )
+                elif text.startswith("/rol"):
+                    nuevo = text[4:].strip()
+                    if not nuevo:
+                        enviar_texto(cfg["token"], chat_id, f"Rol actual:\n{cfg['role']}", proxies)
+                    else:
+                        cfg["role"] = nuevo
+                        histories[chat_id] = []
+                        enviar_texto(cfg["token"], chat_id, "Rol actualizado y memoria limpia.", proxies)
+                elif text.startswith("/tokens"):
+                    arg = text[7:].strip()
+                    if not arg:
+                        enviar_texto(
+                            cfg["token"],
+                            chat_id,
+                            f"maxOutputTokens actual: {cfg['max_tokens']}",
+                            proxies,
+                        )
+                    else:
+                        try:
+                            val = int(arg)
+                            if val < 1:
+                                raise ValueError
+                            cfg["max_tokens"] = val
+                            enviar_texto(
+                                cfg["token"],
+                                chat_id,
+                                f"maxOutputTokens actualizado a {val}.",
+                                proxies,
+                            )
+                        except ValueError:
+                            enviar_texto(cfg["token"], chat_id, "Uso: /tokens 1024", proxies)
+                else:
+                    hist = histories.setdefault(chat_id, [])
+                    try:
+                        reply = llamar_gemini(cfg, hist, text)
+                        enviar_texto(cfg["token"], chat_id, reply, proxies)
+                    except Exception as e:
+                        enviar_texto(cfg["token"], chat_id, f"Error al consultar Gemini: {e}", proxies)
+        except KeyboardInterrupt:
+            print("\nDetenido.")
+            break
+        except Exception as e:
+            print(f"Error de red/polling: {e}")
+            time.sleep(3)
+
+
+if __name__ == "__main__":
+    main()
+    
