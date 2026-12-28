@@ -8,8 +8,11 @@ CONFIG_DB_FILE = "config_guardada.json"
 DEFAULT_API_TYPE = "auto"
 DEFAULT_HOST = "https://generativelanguage.googleapis.com"
 DEFAULT_MODEL = "gemini-3.1-flash-lite"
-DEFAULT_MAX_TOKENS = 1024
+DEFAULT_MAX_TOKENS = 256
 TELEGRAM_MAX_CHARS = 4096
+TARGET_MAX_WORDS = 80
+MAX_HISTORY_MESSAGES = 6  # Mantiene solo los últimos 6 mensajes para evitar saturación
+
 DEFAULT_ROLES = {
     "enriquette": "# Prompt de Rol: Madame Enriquette de Valmont\nElegante, perspicaz, irónica y con modales de salón.",
     "tutor": "Actúa como un tutor paciente, claro y directo que explica conceptos complejos con ejemplos simples.",
@@ -50,12 +53,7 @@ def guardar_config_db(cfg: dict) -> None:
 
 
 def parsear_bloque_datos(texto: str, roles: dict) -> dict | None:
-    """Extrae la configuración a partir de un bloque de texto pegado en consola.
-
-    Acepta separadores '=' o ':' y alias comunes como 'TELEGRAM TOKEN:', 'MODEL:',
-    'ROLE:', etc. Todo el texto que siga a 'ROLE:'/'ROL:' se toma como rol multilínea
-    hasta encontrar otra clave conocida o el final del bloque.
-    """
+    """Extrae la configuración a partir de un bloque de texto pegado en consola."""
     alias_claves = {
         "TOKEN": "TOKEN",
         "TELEGRAM TOKEN": "TOKEN",
@@ -89,7 +87,6 @@ def parsear_bloque_datos(texto: str, roles: dict) -> dict | None:
     leyendo_rol_explicito = False
 
     def separar_clave_valor(linea_txt: str):
-        """Detecta si una línea empieza por una clave conocida usando ':' o '='."""
         pos_eq = linea_txt.find("=")
         pos_co = linea_txt.find(":")
         candidatos = [p for p in (pos_eq, pos_co) if p != -1]
@@ -301,23 +298,60 @@ def resolver_tipo_api(cfg: dict) -> str:
     return "openai"
 
 
-def dividir_mensaje(texto: str, limite: int = TELEGRAM_MAX_CHARS) -> list[str]:
-    """Divide textos largos en bloques de hasta 4096 caracteres para Telegram."""
+def construir_system_prompt(rol_base: str) -> str:
+    """Inyecta la regla estricta de máximo 80 palabras exactas y respuestas completas."""
+    regla_longitud = (
+        f"\n\n[INSTRUCCIÓN DE SISTEMA ESTRICTA]: "
+        f"Responde de forma clara, directa y completa en un MÁXIMO de {TARGET_MAX_WORDS} palabras exactas. "
+        f"No superes bajo ninguna circunstancia las {TARGET_MAX_WORDS} palabras. "
+        f"Asegúrate de cerrar siempre tu idea con una oración completa."
+    )
+    return f"{rol_base.strip()}{regla_longitud}"
+
+
+def recortar_a_palabras(texto: str, max_palabras: int = TARGET_MAX_WORDS) -> str:
+    """Recorta el texto a un máximo de palabras intentando terminar en una oración completa."""
+    palabras = texto.split()
+    if len(palabras) <= max_palabras:
+        return texto
+
+    recorte = " ".join(palabras[:max_palabras])
+    # Buscar el último cierre de oración para que no quede mocho
+    pos_corte = max(recorte.rfind("."), recorte.rfind("!"), recorte.rfind("?"))
+    if pos_corte != -1 and pos_corte > len(recorte) * 0.4:
+        return recorte[: pos_corte + 1].strip()
+    return recorte.rstrip(",;:") + "..."
+
+
+def dividir_mensaje_inteligente(texto: str, limite: int = TELEGRAM_MAX_CHARS) -> list[str]:
+    """Divide textos largos en partes <= 4096 caracteres cortando en finales de oración o párrafo."""
     if len(texto) <= limite:
         return [texto]
+
     partes = []
-    restante = texto
+    restante = texto.strip()
+
     while restante:
         if len(restante) <= limite:
             partes.append(restante)
             break
-        corte = restante.rfind("\n", 0, limite)
-        if corte == -1:
-            corte = restante.rfind(" ", 0, limite)
-        if corte == -1:
-            corte = limite
-        partes.append(restante[:corte].strip())
-        restante = restante[corte:].lstrip()
+
+        subtexto = restante[:limite]
+        pos_corte = -1
+        for delimitador in (".\n", "!\n", "?\n", "\n\n", ". ", "! ", "? ", "\n", " "):
+            idx = subtexto.rfind(delimitador)
+            if idx > pos_corte:
+                if delimitador.strip() in (".", "!", "?"):
+                    pos_corte = idx + 1
+                else:
+                    pos_corte = idx
+
+        if pos_corte <= 0:
+            pos_corte = limite
+
+        partes.append(restante[:pos_corte].strip())
+        restante = restante[pos_corte:].lstrip()
+
     return [p for p in partes if p]
 
 
@@ -325,13 +359,19 @@ def tg_request(token: str, method: str, proxies: dict | None, **params) -> dict:
     """Envía una petición HTTP directa a la API de Telegram."""
     url = f"https://api.telegram.org/bot{token}/{method}"
     resp = requests.post(url, json=params, proxies=proxies, timeout=45)
+    if not resp.ok:
+        print(f"Error de Telegram ({resp.status_code}): {resp.text}")
     resp.raise_for_status()
     return resp.json()
 
 
 def enviar_texto(token: str, chat_id: int, texto: str, proxies: dict | None) -> None:
-    """Envía un mensaje a Telegram dividiéndolo si supera el límite."""
-    for parte in dividir_mensaje(texto):
+    """Envía el mensaje a Telegram asegurando que no supere las 80 palabras."""
+    texto_limpio = (texto or "").strip()
+    if not texto_limpio:
+        texto_limpio = "(El modelo devolvió una respuesta vacía)"
+    texto_final = recortar_a_palabras(texto_limpio, TARGET_MAX_WORDS)
+    for parte in dividir_mensaje_inteligente(texto_final, TELEGRAM_MAX_CHARS):
         tg_request(token, "sendMessage", proxies, chat_id=chat_id, text=parte)
 
 
@@ -343,8 +383,9 @@ def llamar_gemini(cfg: dict, contents: list, proxies: dict | None) -> str:
     else:
         url = f"{base}/v1beta/models/{cfg['model']}:generateContent"
 
+    system_prompt = construir_system_prompt(cfg["role"])
     payload = {
-        "system_instruction": {"parts": [{"text": cfg["role"]}]},
+        "system_instruction": {"parts": [{"text": system_prompt}]},
         "contents": contents,
         "generationConfig": {"maxOutputTokens": cfg["max_tokens"]},
     }
@@ -370,9 +411,10 @@ def llamar_openai_compatible(cfg: dict, messages: list, proxies: dict | None) ->
     if cfg.get("api_key"):
         headers["Authorization"] = f"Bearer {cfg['api_key']}"
 
+    system_prompt = construir_system_prompt(cfg["role"])
     payload = {
         "model": cfg["model"],
-        "messages": [{"role": "system", "content": cfg["role"]}] + messages,
+        "messages": [{"role": "system", "content": system_prompt}] + messages,
         "max_tokens": cfg["max_tokens"],
     }
     resp = requests.post(url, headers=headers, json=payload, proxies=proxies, timeout=60)
@@ -384,21 +426,23 @@ def llamar_openai_compatible(cfg: dict, messages: list, proxies: dict | None) ->
 
 
 def llamar_llm(cfg: dict, history: list, user_text: str, proxies: dict | None) -> str:
-    """Enruta el mensaje al formato de API correspondiente y mantiene el historial."""
+    """Enruta el mensaje al formato de API correspondiente y refresca el historial automáticamente."""
     tipo = resolver_tipo_api(cfg)
     if tipo == "gemini":
         contents = list(history)
         contents.append({"role": "user", "parts": [{"text": user_text}]})
         reply = llamar_gemini(cfg, contents, proxies)
         contents.append({"role": "model", "parts": [{"text": reply}]})
-        history[:] = contents[-12:]
+        # Refresca el historial manteniendo solo los últimos MAX_HISTORY_MESSAGES mensajes
+        history[:] = contents[-MAX_HISTORY_MESSAGES:]
         return reply
 
     messages = list(history)
     messages.append({"role": "user", "content": user_text})
     reply = llamar_openai_compatible(cfg, messages, proxies)
     messages.append({"role": "assistant", "content": reply})
-    history[:] = messages[-12:]
+    # Refresca el historial manteniendo solo los últimos MAX_HISTORY_MESSAGES mensajes
+    history[:] = messages[-MAX_HISTORY_MESSAGES:]
     return reply
 
 
